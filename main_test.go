@@ -88,29 +88,38 @@ func makeTree(t *testing.T, physical, virtual, files []string) string {
 	return root
 }
 
-func TestMaximizeRing(t *testing.T) {
+func TestResizeRing(t *testing.T) {
 	tests := []struct {
 		name        string
 		ring        ethtool.Ring
+		limit       uint32
 		want        ethtool.Ring
 		wantChanged bool
 	}{
-		{"both below max", newRing(256, 4096, 256, 4096), newRing(4096, 4096, 4096, 4096), true},
-		{"only rx below max", newRing(256, 4096, 1024, 1024), newRing(4096, 4096, 1024, 1024), true},
-		{"only tx below max", newRing(1024, 1024, 256, 4096), newRing(1024, 1024, 4096, 4096), true},
-		{"already at max", newRing(4096, 4096, 4096, 4096), newRing(4096, 4096, 4096, 4096), false},
-		{"no maximums reported", newRing(0, 0, 0, 0), newRing(0, 0, 0, 0), false},
+		{"both below max", newRing(256, 4096, 256, 4096), 0, newRing(4096, 4096, 4096, 4096), true},
+		{"only rx below max", newRing(256, 4096, 1024, 1024), 0, newRing(4096, 4096, 1024, 1024), true},
+		{"only tx below max", newRing(1024, 1024, 256, 4096), 0, newRing(1024, 1024, 4096, 4096), true},
+		{"already at max", newRing(4096, 4096, 4096, 4096), 0, newRing(4096, 4096, 4096, 4096), false},
+		{"no maximums reported", newRing(0, 0, 0, 0), 0, newRing(0, 0, 0, 0), false},
 		{
 			"mini and jumbo left alone",
 			ethtool.Ring{RxPending: 1, RxMaxPending: 2, RxMiniPending: 3, RxMiniMaxPending: 4, RxJumboPending: 5, RxJumboMaxPending: 6},
+			0,
 			ethtool.Ring{RxPending: 2, RxMaxPending: 2, RxMiniPending: 3, RxMiniMaxPending: 4, RxJumboPending: 5, RxJumboMaxPending: 6},
 			true,
 		},
+		{"limit below max", newRing(256, 32768, 256, 32768), 8192, newRing(8192, 32768, 8192, 32768), true},
+		{"limit above max", newRing(256, 4096, 256, 4096), 8192, newRing(4096, 4096, 4096, 4096), true},
+		{"limit equals max", newRing(256, 4096, 256, 4096), 4096, newRing(4096, 4096, 4096, 4096), true},
+		{"already at limit", newRing(8192, 32768, 8192, 32768), 8192, newRing(8192, 32768, 8192, 32768), false},
+		{"above limit lowered", newRing(32768, 32768, 32768, 32768), 8192, newRing(8192, 32768, 8192, 32768), true},
+		{"only rx above limit", newRing(32768, 32768, 256, 32768), 8192, newRing(8192, 32768, 8192, 32768), true},
+		{"limit with no maximums reported", newRing(0, 0, 0, 0), 8192, newRing(0, 0, 0, 0), false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, changed := maximizeRing(tt.ring)
+			got, changed := resizeRing(tt.ring, tt.limit)
 			if got != tt.want {
 				t.Errorf("ring = %+v, want %+v", got, tt.want)
 			}
@@ -129,6 +138,7 @@ func TestTune(t *testing.T) {
 		physical []string
 		virtual  []string
 		files    []string
+		limit    uint32
 		dev      fakeDevice
 		wantGets []string
 		wantSets []setCall
@@ -181,6 +191,24 @@ func TestTune(t *testing.T) {
 			wantGets: []string{"eth0"},
 			wantSets: []setCall{{"eth0", maximized}},
 			wantLog:  "eth0: rx 256 -> 2048 | tx 256 -> 1024\n",
+		},
+		{
+			name:     "limit below max",
+			physical: []string{"eth0"},
+			limit:    2048,
+			dev:      fakeDevice{rings: map[string]ethtool.Ring{"eth0": newRing(256, 4096, 256, 4096)}},
+			wantGets: []string{"eth0"},
+			wantSets: []setCall{{"eth0", newRing(2048, 4096, 2048, 4096)}},
+			wantLog:  "eth0: rx 256 -> 2048 | tx 256 -> 2048\n",
+		},
+		{
+			name:     "above limit lowered",
+			physical: []string{"eth0"},
+			limit:    2048,
+			dev:      fakeDevice{rings: map[string]ethtool.Ring{"eth0": maximized}},
+			wantGets: []string{"eth0"},
+			wantSets: []setCall{{"eth0", newRing(2048, 4096, 2048, 4096)}},
+			wantLog:  "eth0: rx 4096 -> 2048 | tx 4096 -> 2048\n",
 		},
 		{
 			name:    "virtual device skipped",
@@ -263,7 +291,7 @@ func TestTune(t *testing.T) {
 			root := makeTree(t, tt.physical, tt.virtual, tt.files)
 
 			var buf bytes.Buffer
-			if code := tune(root, &tt.dev, log.New(&buf, "", 0)); code != tt.wantCode {
+			if code := tune(root, &tt.dev, tt.limit, log.New(&buf, "", 0)); code != tt.wantCode {
 				t.Errorf("exit status = %d, want %d", code, tt.wantCode)
 			}
 
@@ -285,7 +313,7 @@ func TestTuneMissingRoot(t *testing.T) {
 	var buf bytes.Buffer
 
 	root := filepath.Join(t.TempDir(), "missing")
-	if code := tune(root, &dev, log.New(&buf, "", 0)); code != 1 {
+	if code := tune(root, &dev, 0, log.New(&buf, "", 0)); code != 1 {
 		t.Errorf("exit status = %d, want 1", code)
 	}
 	if len(dev.gets) != 0 {
@@ -300,6 +328,7 @@ func TestRun(t *testing.T) {
 	versionLine := "nic-config " + Version + "\n"
 	tuned := "eth0: rx 256 -> 4096 | tx 256 -> 4096\n"
 	maximized := []setCall{{"eth0", newRing(4096, 4096, 4096, 4096)}}
+	capped := "eth0: rx 256 -> 2048 | tx 256 -> 2048\n"
 
 	tests := []struct {
 		name       string
@@ -336,6 +365,46 @@ func TestRun(t *testing.T) {
 			wantStderr: "nic-config: unexpected argument \"extra\"\n" + usage,
 		},
 		{name: "dry run changes nothing", args: []string{"-n"}, wantStderr: "dry run: " + tuned, wantOpens: 1},
+		{
+			name:       "limit",
+			args:       []string{"-max-ring", "2048"},
+			wantStderr: capped,
+			wantOpens:  1,
+			wantSets:   []setCall{{"eth0", newRing(2048, 4096, 2048, 4096)}},
+		},
+		{
+			name:       "limit with equals sign",
+			args:       []string{"-max-ring=2048"},
+			wantStderr: capped,
+			wantOpens:  1,
+			wantSets:   []setCall{{"eth0", newRing(2048, 4096, 2048, 4096)}},
+		},
+		{
+			name:       "limit without a value",
+			args:       []string{"-max-ring"},
+			wantCode:   2,
+			wantStderr: "nic-config: flag needs an argument: -max-ring\n" + usage,
+		},
+		{name: "limit 0 means no limit", args: []string{"-max-ring", "0"}, wantStderr: tuned, wantOpens: 1, wantSets: maximized},
+		{name: "dry run with limit", args: []string{"-n", "-max-ring", "2048"}, wantStderr: "dry run: " + capped, wantOpens: 1},
+		{
+			name:       "limit not a number",
+			args:       []string{"-max-ring", "many"},
+			wantCode:   2,
+			wantStderr: "nic-config: invalid value \"many\" for flag -max-ring: want a number from 0 to 4294967295\n" + usage,
+		},
+		{
+			name:       "negative limit",
+			args:       []string{"-max-ring", "-1"},
+			wantCode:   2,
+			wantStderr: "nic-config: invalid value \"-1\" for flag -max-ring: want a number from 0 to 4294967295\n" + usage,
+		},
+		{
+			name:       "limit too large",
+			args:       []string{"-max-ring", "4294967296"},
+			wantCode:   2,
+			wantStderr: "nic-config: invalid value \"4294967296\" for flag -max-ring: want a number from 0 to 4294967295\n" + usage,
+		},
 		{
 			name:       "dry run reports errors",
 			args:       []string{"-n"},

@@ -29,10 +29,12 @@ Interfaces that appear after the utility has run, like hotplugged NICs, are not 
 ## Usage
 
 ```
-nic-config [-h] [-version] [-n]
+nic-config [-h] [-version] [-n] [-max-ring N]
 ```
 
 Without arguments, it tunes all interfaces right away, which requires root or the ```CAP_NET_ADMIN``` capability. Use ```-n``` to see what would change, without changing it.
+
+Use ```-max-ring N``` to raise the rings only up to N, where the driver's maximum is larger; rings already above N are lowered to N. Newer drivers can report very large maximums (32768 descriptors per queue, or more), and each descriptor holds a pre-allocated receive buffer, so on multi-port, multi-queue NICs the maximum can take gigabytes of RAM; a cap bounds it. The default, 0, means no cap. To set a cap for the systemd service, add it to its ```ExecStart``` line, e.g. ```ExecStart=/usr/local/sbin/nic-config -max-ring 8192```.
 
 If tuning an interface fails, the error is logged, the remaining interfaces are still tuned, and the exit status is 1. The exit status is 2 for invalid arguments.
 

@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -22,13 +24,14 @@ import (
 const (
 	sysClassNet = "/sys/class/net"
 
-	usage = `Usage: nic-config [-h] [-version] [-n]
+	usage = `Usage: nic-config [-h] [-version] [-n] [-max-ring N]
 
 Raises the rx/tx ring parameters of all physical network interfaces to their maximum values.
 
-  -h        show this help
-  -version  show the version
-  -n        show what would change, without changing it
+  -h            show this help
+  -version      show the version
+  -n            show what would change, without changing it
+  -max-ring N   raise rings only up to N, and lower rings above N to N (default 0: no limit)
 `
 )
 
@@ -49,17 +52,32 @@ func (dryRunDevice) SetRing(_ string, ring ethtool.Ring) (ethtool.Ring, error) {
 	return ring, nil
 }
 
-// maximizeRing raises the rx/tx ring sizes to their maximums, and reports whether that changed anything.
-func maximizeRing(ring ethtool.Ring) (ethtool.Ring, bool) {
-	changed := ring.RxPending < ring.RxMaxPending || ring.TxPending < ring.TxMaxPending
+// ringSize returns the size for one ring: raised to its maximum, or with a limit (0 means none), to the smaller of the
+// maximum and the limit, and lowered to the limit if it is above it.
+func ringSize(current, maximum, limit uint32) uint32 {
+	if limit == 0 {
+		return max(current, maximum)
+	}
+	if current > limit {
+		return limit
+	}
 
-	ring.RxPending = max(ring.RxPending, ring.RxMaxPending)
-	ring.TxPending = max(ring.TxPending, ring.TxMaxPending)
+	return max(current, min(maximum, limit))
+}
+
+// resizeRing sizes the rx/tx rings with ringSize, and reports whether that changed anything.
+func resizeRing(ring ethtool.Ring, limit uint32) (ethtool.Ring, bool) {
+	rx := ringSize(ring.RxPending, ring.RxMaxPending, limit)
+	tx := ringSize(ring.TxPending, ring.TxMaxPending, limit)
+	changed := rx != ring.RxPending || tx != ring.TxPending
+
+	ring.RxPending = rx
+	ring.TxPending = tx
 
 	return ring, changed
 }
 
-func updateInterface(dev ringDevice, intf string, logger *log.Logger) error {
+func updateInterface(dev ringDevice, intf string, limit uint32, logger *log.Logger) error {
 	ring, err := dev.GetRing(intf)
 	if errors.Is(err, syscall.EOPNOTSUPP) {
 		// The driver has no ring parameters to tune.
@@ -69,12 +87,12 @@ func updateInterface(dev ringDevice, intf string, logger *log.Logger) error {
 		return err
 	}
 
-	maximized, changed := maximizeRing(ring)
+	resized, changed := resizeRing(ring, limit)
 	if !changed {
 		return nil
 	}
 
-	applied, err := dev.SetRing(intf, maximized)
+	applied, err := dev.SetRing(intf, resized)
 	if err != nil {
 		return err
 	}
@@ -103,9 +121,9 @@ func isPhysical(fullpath string) (bool, error) {
 	return !strings.HasPrefix(dev, "../../devices/virtual/"), nil
 }
 
-// tune tunes every physical interface listed under root, carrying on after errors. It returns the exit status, 1 if
-// anything failed.
-func tune(root string, dev ringDevice, logger *log.Logger) int {
+// tune tunes every physical interface listed under root, with ring sizes limited to limit (0 means no limit), carrying
+// on after errors. It returns the exit status, 1 if anything failed.
+func tune(root string, dev ringDevice, limit uint32, logger *log.Logger) int {
 	devices, err := os.ReadDir(root)
 	if err != nil {
 		logger.Print(err)
@@ -127,7 +145,7 @@ func tune(root string, dev ringDevice, logger *log.Logger) int {
 			continue
 		}
 
-		if err := updateInterface(dev, intf, logger); err != nil {
+		if err := updateInterface(dev, intf, limit, logger); err != nil {
 			logger.Printf("%s: %v", intf, err)
 			code = 1
 		}
@@ -142,6 +160,16 @@ func run(args []string, root string, open func() (ringDevice, error), stdout, st
 	flags.SetOutput(io.Discard) // messages are printed below
 	version := flags.Bool("version", false, "")
 	dryRun := flags.Bool("n", false, "")
+	var maxRing uint32
+	flags.Func("max-ring", "", func(s string) error {
+		n, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("want a number from 0 to %d", uint32(math.MaxUint32))
+		}
+		maxRing = uint32(n)
+
+		return nil
+	})
 
 	err := flags.Parse(args)
 	if err == nil && flags.NArg() > 0 {
@@ -177,7 +205,7 @@ func run(args []string, root string, open func() (ringDevice, error), stdout, st
 		dev = dryRunDevice{dev}
 	}
 
-	return tune(root, dev, logger)
+	return tune(root, dev, maxRing, logger)
 }
 
 func main() {
